@@ -294,11 +294,11 @@ def _(K_r, KoopmanSpectrumEDMD, dictionary, edmd, plt):
     eigs_ct = spectrum.continuous_time_eigenvalues(dt_eff=edmd.dt_eff)
 
     fig_eigs, ax_eigs = plt.subplots(figsize=(4, 4))
-    ax_eigs.plot(eigs_ct.real, eigs_ct.imag, "x", ms=6)
+    ax_eigs.plot(eigs_ct.real, eigs_ct.imag, "x", ms=10)
     ax_eigs.set_xlabel(r"$\mathbf{Re}\lambda_k$",size=16)
     ax_eigs.set_ylabel(r"$\mathbf{Im}\lambda_k$",size=16)
     ax_eigs.grid(alpha=0.4)
-    ax_eigs.set_title("Eigenvalues Koopman Generator")
+    ax_eigs.set_title("Koopman eigenvalues")
     plt.xlim(-1.5,0.2)
     plt.ylim(-20,20)
     plt.tight_layout()
