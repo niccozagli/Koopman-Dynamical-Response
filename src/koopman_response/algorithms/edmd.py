@@ -22,6 +22,7 @@ class EDMD:
         self.G: Optional[np.ndarray] = None
         self.A: Optional[np.ndarray] = None
         self.K: Optional[np.ndarray] = None
+        self._gram_is_diagonal = False
 
     @property
     def n_features(self) -> int:
@@ -45,6 +46,15 @@ class EDMD:
 
         if fit_dictionary:
             self.dictionary.fit(X)
+
+        snapshot_matrices = getattr(self.dictionary, "snapshot_matrices", None)
+        if callable(snapshot_matrices):
+            G, A = snapshot_matrices(X, Y)
+            self.G = G
+            self.A = A
+            self.K = None
+            self._gram_is_diagonal = True
+            return G, A
 
         n_samples = X.shape[0]
         n_features = self.dictionary.n_features
@@ -72,6 +82,7 @@ class EDMD:
         self.G = G
         self.A = A
         self.K = None
+        self._gram_is_diagonal = False
         return G, A
 
     def solve_koopman(
@@ -92,7 +103,12 @@ class EDMD:
         if reg > 0.0:
             G = G + reg * np.eye(G.shape[0], dtype=G.dtype)
 
-        if use_pinv:
+        if use_pinv and self._gram_is_diagonal:
+            diag = np.diag(G)
+            K = np.zeros_like(A)
+            nonzero = np.abs(diag) > 0
+            K[nonzero, :] = A[nonzero, :] / diag[nonzero, None]
+        elif use_pinv:
             K = np.linalg.pinv(G) @ A
         else:
             K = np.linalg.solve(G, A)

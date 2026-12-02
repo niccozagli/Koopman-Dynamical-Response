@@ -12,7 +12,9 @@ from koopman_response.utils.signal import find_index
 
 
 def _iter_active_dims(
-    X_values: np.ndarray | Dict[int, np.ndarray] | Sequence[np.ndarray | float | int | None],
+    X_values: (
+        np.ndarray | Dict[int, np.ndarray] | Sequence[np.ndarray | float | int | None]
+    ),
     n_samples: int,
     dim: int,
 ) -> List[Tuple[int, np.ndarray]]:
@@ -153,9 +155,7 @@ class Dictionary(ABC):
         """
         return np.linalg.pinv(G) @ delta
 
-    def delta_from_constant(
-        self, data: np.ndarray, X_const: np.ndarray
-    ) -> np.ndarray:
+    def delta_from_constant(self, data: np.ndarray, X_const: np.ndarray) -> np.ndarray:
         """
         Optional: compute Delta_i for constant forcing X_const.
         """
@@ -164,6 +164,218 @@ class Dictionary(ABC):
             raise ValueError("X_const must be a 1D array of shape (dim,)")
         X_values = np.tile(X_const, (data.shape[0], 1))
         return self.delta_from_trajectory(data, X_values)
+
+
+class UlamDictionary(Dictionary):
+    """Indicator dictionary on a uniform rectangular partition."""
+
+    def __init__(
+        self,
+        bins: int | Sequence[int],
+        dim: int,
+        bounds: Sequence[Tuple[float, float]] | None = None,
+    ):
+        if dim < 1:
+            raise ValueError("dim must be >= 1")
+        self.dim = dim
+        self.bins = self._normalize_bins(bins)
+        self._n_features = int(np.prod(self.bins))
+        self.bounds = self._validate_bounds(bounds) if bounds is not None else None
+
+    def _normalize_bins(self, bins: int | Sequence[int]) -> np.ndarray:
+        if isinstance(bins, (int, np.integer)) and not isinstance(bins, bool):
+            bins_arr = np.full(self.dim, int(bins), dtype=int)
+        else:
+            try:
+                bins_list = list(bins)
+            except TypeError as exc:
+                raise ValueError("bins must be an int or a sequence of ints") from exc
+            if len(bins_list) != self.dim:
+                raise ValueError("bins must be an int or have length dim")
+            if any(
+                not isinstance(bin_count, (int, np.integer))
+                or isinstance(bin_count, bool)
+                for bin_count in bins_list
+            ):
+                raise ValueError("bins must be positive integers")
+            bins_arr = np.asarray(bins_list, dtype=int)
+
+        if np.any(bins_arr <= 0):
+            raise ValueError("bins must be positive in every dimension")
+        return bins_arr
+
+    def _validate_bounds(
+        self, bounds: Sequence[Tuple[float, float]] | np.ndarray
+    ) -> np.ndarray:
+        bounds_arr = np.asarray(bounds, dtype=np.float64)
+        if bounds_arr.shape != (self.dim, 2):
+            raise ValueError("bounds must have shape (dim, 2)")
+        if not np.all(np.isfinite(bounds_arr)):
+            raise ValueError("bounds must contain only finite values")
+        if np.any(bounds_arr[:, 1] <= bounds_arr[:, 0]):
+            raise ValueError("Each bounds interval must satisfy lower < upper")
+        return bounds_arr
+
+    def _require_bounds(self) -> np.ndarray:
+        if self.bounds is None:
+            raise ValueError("bounds are not set. Call fit(data) or pass bounds.")
+        return self.bounds
+
+    @property
+    def n_features(self) -> int:
+        return self._n_features
+
+    def fit(self, data: np.ndarray) -> "UlamDictionary":
+        data = np.asarray(data, dtype=np.float64)
+        if data.ndim != 2 or data.shape[1] != self.dim:
+            raise ValueError("data must have shape (n_samples, dim)")
+        if data.shape[0] == 0:
+            raise ValueError("data must contain at least one sample")
+
+        if self.bounds is None:
+            inferred_bounds = np.column_stack(
+                (np.min(data, axis=0), np.max(data, axis=0))
+            )
+            self.bounds = self._validate_bounds(inferred_bounds)
+        return self
+
+    def _cell_indices(self, data: np.ndarray) -> np.ndarray:
+        data = np.asarray(data, dtype=np.float64)
+        if data.ndim != 2 or data.shape[1] != self.dim:
+            raise ValueError("data must have shape (n_samples, dim)")
+
+        bounds = self._require_bounds()
+        lower = bounds[:, 0]
+        upper = bounds[:, 1]
+        valid = np.all((data >= lower) & (data <= upper), axis=1)
+
+        flat_indices = np.full(data.shape[0], -1, dtype=int)
+        if not np.any(valid):
+            return flat_indices
+
+        widths = upper - lower
+        scaled = (data[valid] - lower) / widths * self.bins
+        multi_indices = np.floor(scaled).astype(int)
+        multi_indices = np.minimum(multi_indices, self.bins - 1)
+
+        flat_indices[valid] = np.ravel_multi_index(
+            multi_indices.T,
+            dims=tuple(self.bins.tolist()),
+        )
+        return flat_indices
+
+    def cell_indices(self, data: np.ndarray) -> np.ndarray:
+        """
+        Return flattened Ulam cell indices for a batch of points.
+
+        Points outside the partition bounds receive index -1, matching the
+        all-zero indicator-vector convention used by evaluate_batch().
+        """
+        return self._cell_indices(data)
+
+    def cell_centers(self) -> np.ndarray:
+        """
+        Return the center point of each Ulam cell.
+
+        Centers are flattened with the same ordering as cell_indices().
+        """
+        bounds = self._require_bounds()
+        axes = [
+            np.linspace(
+                bounds[d, 0] + 0.5 * (bounds[d, 1] - bounds[d, 0]) / self.bins[d],
+                bounds[d, 1] - 0.5 * (bounds[d, 1] - bounds[d, 0]) / self.bins[d],
+                self.bins[d],
+            )
+            for d in range(self.dim)
+        ]
+        grids = np.meshgrid(*axes, indexing="ij")
+        return np.column_stack([grid.ravel() for grid in grids])
+
+    def boundary_cell_mask(self) -> np.ndarray:
+        """
+        Return True for cells touching the rectangular partition boundary.
+        """
+        multi_indices = np.array(
+            np.unravel_index(
+                np.arange(self.n_features),
+                tuple(self.bins.tolist()),
+            )
+        ).T
+        is_lower_boundary = multi_indices == 0
+        is_upper_boundary = multi_indices == (self.bins - 1)
+        return np.any(is_lower_boundary | is_upper_boundary, axis=1)
+
+    def interior_cell_mask(self) -> np.ndarray:
+        """
+        Return True for cells that do not touch the partition boundary.
+        """
+        return ~self.boundary_cell_mask()
+
+    def snapshot_matrices(
+        self, X: np.ndarray, Y: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """
+        Compute EDMD Gram matrices for one-hot Ulam features from cell counts.
+
+        This is equivalent to dense indicator feature evaluation but avoids
+        forming large mostly-zero feature batches.
+        """
+        X = np.asarray(X, dtype=np.float64)
+        Y = np.asarray(Y, dtype=np.float64)
+        if X.shape != Y.shape:
+            raise ValueError("X and Y must have the same shape")
+        if X.ndim != 2 or X.shape[1] != self.dim:
+            raise ValueError("X and Y must have shape (n_samples, dim)")
+
+        n_samples = X.shape[0]
+        if n_samples == 0:
+            raise ValueError("X and Y must contain at least one sample")
+        source_cells = self._cell_indices(X)
+        target_cells = self._cell_indices(Y)
+
+        G = np.zeros((self.n_features, self.n_features), dtype=np.float64)
+        source_in_bounds = source_cells >= 0
+        source_counts = np.bincount(
+            source_cells[source_in_bounds],
+            minlength=self.n_features,
+        ).astype(np.float64)
+        np.fill_diagonal(G, source_counts / n_samples)
+
+        A = np.zeros((self.n_features, self.n_features), dtype=np.float64)
+        transitions_in_bounds = source_in_bounds & (target_cells >= 0)
+        np.add.at(
+            A,
+            (
+                source_cells[transitions_in_bounds],
+                target_cells[transitions_in_bounds],
+            ),
+            1.0,
+        )
+        A /= n_samples
+
+        return G, A
+
+    def evaluate(self, x: np.ndarray) -> np.ndarray:
+        x_arr = np.asarray(x, dtype=np.float64)
+        if x_arr.ndim != 1 or x_arr.shape[0] != self.dim:
+            raise ValueError(f"Expected x with shape ({self.dim},)")
+
+        phi = np.zeros(self.n_features, dtype=np.float64)
+        cell_index = self._cell_indices(x_arr.reshape(1, -1))[0]
+        if cell_index >= 0:
+            phi[cell_index] = 1.0
+        return phi
+
+    def evaluate_batch(self, data: np.ndarray) -> np.ndarray:
+        data = np.asarray(data, dtype=np.float64)
+        if data.ndim != 2 or data.shape[1] != self.dim:
+            raise ValueError("data must have shape (n_samples, dim)")
+
+        phi = np.zeros((data.shape[0], self.n_features), dtype=np.float64)
+        cell_indices = self._cell_indices(data)
+        valid = cell_indices >= 0
+        phi[np.nonzero(valid)[0], cell_indices[valid]] = 1.0
+        return phi
 
 
 class ChebyshevDictionary(Dictionary):
@@ -196,9 +408,7 @@ class ChebyshevDictionary(Dictionary):
 
     def evaluate_batch(self, data: np.ndarray) -> np.ndarray:
         if data.shape[1] != self.dim:
-            raise ValueError(
-                f"Expected data with dim={self.dim}, got {data.shape[1]}"
-            )
+            raise ValueError(f"Expected data with dim={self.dim}, got {data.shape[1]}")
         n_samples = data.shape[0]
         n_features = len(self.indices)
         psi = np.empty((n_samples, n_features), dtype=np.float64)
@@ -320,9 +530,7 @@ class ChebyshevDictionary(Dictionary):
             delta += np.mean(dpsi.conj() * x_d[:, None], axis=0)
         return delta
 
-    def delta_from_constant(
-        self, data: np.ndarray, X_const: np.ndarray
-    ) -> np.ndarray:
+    def delta_from_constant(self, data: np.ndarray, X_const: np.ndarray) -> np.ndarray:
         """
         Compute Delta_i = (1/N) sum_t X_const · ∇psi_i^*(x_t)
         for constant forcing X_const.
@@ -434,21 +642,26 @@ class FourierDictionary(Dictionary):
         if x.shape[0] != self.dim:
             raise ValueError(f"Expected x with dim={self.dim}, got {x.shape[0]}")
         if self.k_vectors.size == 0:
-            base = np.array([1.0], dtype=np.complex128) if self.include_constant else np.array([], dtype=np.complex128)
+            base = (
+                np.array([1.0], dtype=np.complex128)
+                if self.include_constant
+                else np.array([], dtype=np.complex128)
+            )
             return base * self._norm_factor
 
         phases = (self.k_vectors / self.L) @ x
         values = np.exp(1j * 2 * np.pi * phases)
 
         if self.include_constant:
-            return np.concatenate(([1.0], values)).astype(np.complex128) * self._norm_factor
+            return (
+                np.concatenate(([1.0], values)).astype(np.complex128)
+                * self._norm_factor
+            )
         return values.astype(np.complex128) * self._norm_factor
 
     def evaluate_batch(self, data: np.ndarray) -> np.ndarray:
         if data.shape[1] != self.dim:
-            raise ValueError(
-                f"Expected data with dim={self.dim}, got {data.shape[1]}"
-            )
+            raise ValueError(f"Expected data with dim={self.dim}, got {data.shape[1]}")
 
         n_samples = data.shape[0]
         n_k = self.k_vectors.shape[0]
@@ -524,9 +737,7 @@ class FourierDictionary(Dictionary):
 
         return delta
 
-    def delta_from_constant(
-        self, data: np.ndarray, X_const: np.ndarray
-    ) -> np.ndarray:
+    def delta_from_constant(self, data: np.ndarray, X_const: np.ndarray) -> np.ndarray:
         """
         Compute Delta_i = (1/N) sum_t X_const · ∇psi_i^*(x_t)
         for constant forcing X_const.
